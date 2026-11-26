@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Pocket ID - Tester Environment CLI
+# Usage: ./tester-env <command> [--run-id <id>] [--port <port>]
+# Commands: deploy, seed, verify, reset, stop, logs, status
+#
+# Build is from editable source via docker/Dockerfile in this directory
+# (multi-stage source build: vite-plus frontend + golang backend -> alpine
+# runtime), NOT a prebuilt image.
+# Single container on 1411, SQLite + uploads + keys in /app/data (named volume).
+# Deterministic first run: POST /api/signup/setup creates the initial admin
+# (no SMTP needed); browser login bypasses passkeys via
+# `pocket-id one-time-access-token <username>` redeemed at /lc/<token>.
+
+RUN_ID="default"
+PORT="1411"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TESTER_ENV_PROJECT="${TESTER_ENV_PROJECT:-tester-env}"
+TESTER_ENV_APP="${TESTER_ENV_APP:-pocket-id}"
+TESTER_ENV_SCENARIO="${TESTER_ENV_SCENARIO:-manual}"
+# Pinned deterministic secrets/config. >=16 bytes required for ENCRYPTION_KEY.
+CADDY_IMAGE="${CADDY_IMAGE:-caddy:2-alpine}"
+ENCRYPTION_KEY="${ENCRYPTION_KEY:-pocket-id-tester-env-key-0123456789abcdef}"
+ADMIN_USERNAME="${ADMIN_USERNAME:-admin}"
+ADMIN_EMAIL="${ADMIN_EMAIL:-admin@example.com}"
+
+refresh_names() {
+    local suffix=""
+    if [[ "${RUN_ID}" != "default" ]]; then
+        suffix="-${RUN_ID}"
+    fi
+
+    CONTAINER_NAME="tester-env-pocket-id${suffix}"
+    PROXY_NAME="tester-env-pocket-id-proxy${suffix}"
+    NETWORK_NAME="tester-env-pocket-id-net${suffix}"
+    DATA_VOLUME="pocket-id-data${suffix}"
+    # IMAGE_TAG set by scripts/rl-env to a content-addressed tag so identical
+    # (baseline, patch-set) combos share an image. Manual invocations get :dev.
+    IMAGE_NAME="${IMAGE_TAG:-tester-env-pocket-id:dev}"
+    # APP_URL must be reachable from the browser. The runner exports the
+    # bridge-gateway origin; manual runs fall back to localhost.
+    APP_URL="${APP_URL:-${TESTER_ENV_BROWSER_ORIGIN:-http://localhost:${PORT}}}"
+}
+
+cmd_deploy() {
+    echo "==> Resetting any previous run (${RUN_ID})..."
+    cmd_reset_inner
+
+    echo "==> Building Docker image from source (docker/Dockerfile)..."
+    docker build \
+        --label "tester-env.project=${TESTER_ENV_PROJECT}" \
+        --label "tester-env.app=${TESTER_ENV_APP}" \
+        --label "tester-env.scenario=${TESTER_ENV_SCENARIO}" \
+        -f "${SCRIPT_DIR}/docker/Dockerfile" \
+        -t "${IMAGE_NAME}" \
+        "${SCRIPT_DIR}"
+
+    echo "==> Creating data volume ${DATA_VOLUME} (reuse if present)..."
+    if ! docker volume inspect "${DATA_VOLUME}" >/dev/null 2>&1; then
+        docker volume create \
+            --label "tester-env.project=${TESTER_ENV_PROJECT}" \
+            --label "tester-env.app=${TESTER_ENV_APP}" \
+            --label "tester-env.scenario=${TESTER_ENV_SCENARIO}" \
+            "${DATA_VOLUME}" >/dev/null
+    fi
+
+    echo "==> Creating network ${NETWORK_NAME} (reuse if present)..."
+    if ! docker network inspect "${NETWORK_NAME}" >/dev/null 2>&1; then
+        docker network create \
+            --label "tester-env.project=${TESTER_ENV_PROJECT}" \
+            --label "tester-env.app=${TESTER_ENV_APP}" \
+            --label "tester-env.scenario=${TESTER_ENV_SCENARIO}" \
+            "${NETWORK_NAME}" >/dev/null
+    fi
+
+    echo "==> Starting Pocket ID (app net ${NETWORK_NAME}, no host ports)..."
+    docker run -d --name "${CONTAINER_NAME}" \
+        --label "tester-env.project=${TESTER_ENV_PROJECT}" \
+        --label "tester-env.app=${TESTER_ENV_APP}" \
+        --label "tester-env.scenario=${TESTER_ENV_SCENARIO}" \
+        --network "${NETWORK_NAME}" --network-alias app \
+        -v "${DATA_VOLUME}:/app/data" \
+        -e "APP_URL=${APP_URL}" \
+        -e "ENCRYPTION_KEY=${ENCRYPTION_KEY}" \
+        -e VERSION_CHECK_DISABLED=true \
+        -e ANALYTICS_DISABLED=true \
+        "${IMAGE_NAME}" >/dev/null
+
+    echo "==> Starting browser proxy ${PROXY_NAME} on host port ${PORT} (strips Secure from cookies)..."
+    docker run -d --name "${PROXY_NAME}" \
+        --label "tester-env.project=${TESTER_ENV_PROJECT}" \
+        --label "tester-env.app=${TESTER_ENV_APP}" \
+        --label "tester-env.scenario=${TESTER_ENV_SCENARIO}" \
+        --network "${NETWORK_NAME}" \
+        -p "${PORT}:1411" \
+        -v "${SCRIPT_DIR}/Caddyfile.tester-env:/etc/caddy/Caddyfile:ro" \
+        "${CADDY_IMAGE}" >/dev/null
+
+    echo "==> Waiting for app to respond..."
+    local i
+    for i in $(seq 1 45); do
+        if curl -fs -o /dev/null "http://localhost:${PORT}/api/signup/setup" 2>/dev/null \
+            || [ "$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:${PORT}/api/signup/setup" 2>/dev/null)" = "404" ]; then
+            break
+        fi
+        sleep 2
+        if [[ "${i}" == "45" ]]; then
+            echo "ERROR: Pocket ID did not respond in time."
+            docker logs "${CONTAINER_NAME}" 2>&1 | tail -20 || true
+            exit 1
+        fi
+    done
+
+    echo "==> Creating deterministic initial admin (${ADMIN_USERNAME}) if setup is open..."
+    local code
+    code="$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:${PORT}/api/signup/setup" 2>/dev/null || true)"
+    if [[ "${code}" == "204" ]]; then
+        curl -fs -X POST "http://localhost:${PORT}/api/signup/setup" \
+            -H 'Content-Type: application/json' \
+            -d "{\"username\":\"${ADMIN_USERNAME}\",\"email\":\"${ADMIN_EMAIL}\"}" >/dev/null
+        echo "==> Admin '${ADMIN_USERNAME}' created."
+    elif [[ "${code}" == "404" ]]; then
+        echo "==> Setup already completed (volume reused); keeping existing admin."
+    else
+        echo "ERROR: unexpected setup state HTTP ${code}."
+        exit 1
+    fi
+
+    echo "==> Deployment complete. App running at http://localhost:${PORT} (browser origin: ${APP_URL})"
+    echo "==> Seeding deterministic baseline data..."
+    cmd_seed
+    echo "==> Browser login (no passkey needed): run"
+    echo "    ./tester-env token"
+    echo "    then open the printed /lc/<token> URL in the browser."
+}
+
+cmd_seed() {
+    # Deterministic realistic baseline: 12 users, 4 groups + memberships,
+    # 4 OIDC clients, 2 API keys, 1 signup token (idempotent, stdlib only).
+    python3 "${SCRIPT_DIR}/tester-env-seed.py" --port "${PORT}" --container "${CONTAINER_NAME}" --admin "${ADMIN_USERNAME}" seed
+}
+
+cmd_verify() {
+    echo "==> Verifying deployment..."
+    local code
+    code="$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:${PORT}/" 2>/dev/null || true)"
+    if [[ "${code}" != "200" ]]; then
+        echo "ERROR: UI index returned HTTP ${code} (want 200)."
+        exit 1
+    fi
+    code="$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:${PORT}/api/signup/setup" 2>/dev/null || true)"
+    if [[ "${code}" != "404" ]]; then
+        echo "ERROR: setup endpoint returned HTTP ${code} (want 404 = admin exists)."
+        exit 1
+    fi
+    echo "==> Verification complete: UI reachable, initial admin exists."
+    echo "==> Verifying seeded baseline data..."
+    python3 "${SCRIPT_DIR}/tester-env-seed.py" --port "${PORT}" --container "${CONTAINER_NAME}" --admin "${ADMIN_USERNAME}" verify
+}
+
+cmd_reset_inner() {
+    docker stop "${CONTAINER_NAME}" 2>/dev/null || true
+    docker rm "${CONTAINER_NAME}" 2>/dev/null || true
+    docker stop "${PROXY_NAME}" 2>/dev/null || true
+    docker rm "${PROXY_NAME}" 2>/dev/null || true
+    docker network rm "${NETWORK_NAME}" 2>/dev/null || true
+    docker volume rm "${DATA_VOLUME}" 2>/dev/null || true
+}
+
+cmd_reset() {
+    echo "==> Resetting environment (rm container + data volume, keeps image)..."
+    cmd_reset_inner
+    echo "==> Reset complete. Run 'deploy' to start fresh."
+}
+
+cmd_stop() {
+    echo "==> Stopping containers (preserves data volume)..."
+    docker stop "${CONTAINER_NAME}" 2>/dev/null || true
+    docker stop "${PROXY_NAME}" 2>/dev/null || true
+    echo "==> Stopped."
+}
+
+cmd_logs() {
+    docker logs -f "${CONTAINER_NAME}" 2>/dev/null || echo "Container not running."
+}
+
+cmd_status() {
+    if docker ps --filter "name=${CONTAINER_NAME}" --format "{{.Names}}" | grep -q "^${CONTAINER_NAME}$"; then
+        echo "Status: RUNNING"
+        echo "URL: http://localhost:${PORT}"
+        echo "Browser origin (APP_URL): ${APP_URL}"
+        echo "Container: ${CONTAINER_NAME} + ${PROXY_NAME}"
+    else
+        echo "Status: NOT RUNNING"
+    fi
+}
+
+cmd_token() {
+    # Mint a one-time browser login link for a user (default: admin).
+    # The binary prints the link with the container's APP_URL origin; rewrite a
+    # loopback origin to the configured browser origin so the printed URL works
+    # from a browser (e.g. http://host.docker.internal:<port>).
+    local user="${ADMIN_USERNAME}"
+    # Allow `./tester-env token <username>` as second positional arg.
+    for ((i=2; i<=$#; i++)); do
+        local arg="${!i}"
+        case "${arg}" in
+            --run-id|--port) ((i++)) ;;
+            --*) ;;
+            *) user="${arg}" ;;
+        esac
+    done
+    docker exec "${CONTAINER_NAME}" /app/pocket-id one-time-access-token "${user}" 2>/dev/null \
+        | sed -e "s|http://localhost:${PORT}|${APP_URL}|g" -e "s|http://127.0.0.1:${PORT}|${APP_URL}|g"
+}
+
+cmd_help() {
+    cat <<EOF
+Pocket ID - Tester Environment CLI
+
+Usage: ./tester-env <command> [--run-id <id>] [--port <port>]
+
+Commands:
+  deploy    Build image from source, start container, create admin user, seed baseline
+  seed      Create deterministic baseline (12 users, 4 groups, 4 OIDC clients, 2 API keys, 1 signup token; idempotent)
+  verify    Assert UI reachable, admin exists, and seeded baseline matches manifest
+  reset     Stop/remove container + data volume (clean slate, keeps image)
+  stop      Stop container (preserves data volume)
+  token [user]  Mint a one-time browser login link (default: ${ADMIN_USERNAME})
+  logs      Tail container logs
+  status    Show container status
+  help      Show this help message
+
+Options:
+  --run-id <id>     Isolate container/volume names for parallel runs.
+                    Default: default
+  --port <port>     Host port to bind to container port 1411.
+                    Default: 1411
+
+Env (pinned automatically, overridable):
+  APP_URL (default: $TESTER_ENV_BROWSER_ORIGIN or http://localhost:<port>)
+  IMPORTANT: browsers in containers reach the app at
+  http://host.docker.internal:<port>, and the backend CSRF-blocks POSTs from
+  origins other than APP_URL. For browser runs deploy with e.g.
+    TESTER_ENV_BROWSER_ORIGIN=http://host.docker.internal:1411 ./tester-env deploy
+  so APP_URL, printed login links, and CSRF checks all use the browser origin.
+  ENCRYPTION_KEY (default: pinned deterministic key)
+  ADMIN_USERNAME (default: admin)
+  ADMIN_EMAIL (default: admin@example.com)
+
+Login: no password/passkey needed in the browser. Run
+  ./tester-env token
+and open the printed /lc/<token> URL.
+EOF
+}
+
+main() {
+    local cmd="${1:-help}"
+
+    for ((i=2; i<=$#; i++)); do
+        local arg="${!i}"
+        case "${arg}" in
+            --run-id)
+                local next=$((i+1))
+                if [[ ${next} -le $# ]]; then
+                    RUN_ID="${!next}"
+                    ((i++))
+                else
+                    echo "Error: --run-id requires a value"
+                    exit 1
+                fi
+                ;;
+            --port)
+                local next=$((i+1))
+                if [[ ${next} -le $# ]]; then
+                    PORT="${!next}"
+                    ((i++))
+                else
+                    echo "Error: --port requires a value"
+                    exit 1
+                fi
+                ;;
+            --help|-h)
+                cmd_help
+                exit 0
+                ;;
+            --*)
+                echo "Error: unknown argument '${arg}'"
+                cmd_help
+                exit 1
+                ;;
+        esac
+    done
+
+    refresh_names
+
+    case "${cmd}" in
+        deploy) cmd_deploy ;;
+        seed) cmd_seed ;;
+        verify) cmd_verify ;;
+        reset) cmd_reset ;;
+        stop) cmd_stop ;;
+        token) cmd_token "$@" ;;
+        logs) cmd_logs ;;
+        status) cmd_status ;;
+        help|--help|-h) cmd_help ;;
+        *)
+            echo "Error: unknown command '${cmd}'"
+            cmd_help
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

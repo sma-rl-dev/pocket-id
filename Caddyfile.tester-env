@@ -1,0 +1,17 @@
+{
+	admin off
+	auto_https off
+}
+
+# Tester-env browser proxy for Pocket ID.
+# Browsers in containers reach the app as http://host.docker.internal:<port>,
+# but the backend always sets `Secure` session cookies, which browsers never
+# send back over plain http to a non-localhost host. This proxy strips the
+# `Secure` attribute so the cookie session works over http. Safe here: with an
+# http APP_URL the app uses unprefixed cookie names (access_token, session),
+# so no `__Secure-`/`__Host-` prefixed cookie loses a required attribute.
+:1411 {
+	reverse_proxy app:1411 {
+		header_down Set-Cookie "(?i); secure" ""
+	}
+}
